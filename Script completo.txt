@@ -1,0 +1,975 @@
+################################################################################
+# CLASSIFICAÇÃO DE GENÓTIPOS DE Coffea canephora
+# Script completo: filtros + modelos + análises aprofundadas + MDS (2D e 3D)
+# COM CORES DISTINTAS E ALTO CONTRASTE
+################################################################################
+
+# ==============================================================================
+# 0. CONFIGURAÇÕES INICIAIS
+# ==============================================================================
+rm(list = ls())
+setwd("C:/Doutorado_Vinicius/SNPs")   # <-- AJUSTE AQUI
+
+# Carregar pacotes base
+library(dartR)
+library(caret)
+library(randomForest)
+library(gbm)
+library(nnet)
+library(kernlab)
+library(ggplot2)
+library(adegenet)
+library(dplyr)
+library(tidyr)
+library(MLmetrics)
+
+# Pacotes para análises estendidas
+if (!require("corrplot")) install.packages("corrplot")
+if (!require("pROC")) install.packages("pROC")
+if (!require("reshape2")) install.packages("reshape2")
+if (!require("gridExtra")) install.packages("gridExtra")
+if (!require("ggpubr")) install.packages("ggpubr")
+if (!require("iml")) install.packages("iml")
+if (!require("randomForestExplainer")) install.packages("randomForestExplainer")
+if (!require("ggrepel")) install.packages("ggrepel")
+if (!require("irr")) install.packages("irr")
+if (!require("psych")) install.packages("psych")
+if (!require("microbenchmark")) install.packages("microbenchmark")
+if (!require("plotly")) install.packages("plotly")
+if (!require("scatterplot3d")) install.packages("scatterplot3d")
+if (!require("RColorBrewer")) install.packages("RColorBrewer")
+if (!require("viridis")) install.packages("viridis")
+
+library(corrplot)
+library(pROC)
+library(reshape2)
+library(gridExtra)
+library(ggpubr)
+library(iml)
+library(randomForestExplainer)
+library(ggrepel)
+library(irr)
+library(psych)
+library(microbenchmark)
+library(plotly)
+library(scatterplot3d)
+library(RColorBrewer)
+library(viridis)
+
+set.seed(123)
+if (!dir.exists("resultados")) dir.create("resultados")
+
+# ==============================================================================
+# 1. CARREGAR DADOS
+# ==============================================================================
+cat("\n>>> 1. Carregando dados...\n")
+
+coffea <- gl.read.dart("Report_SNPs_1Row_Blast_Canephora_SC321_466_532.csv")
+pop_info <- read.csv("ind_pop2.csv", sep = ",")
+coffea$ind.names <- pop_info$ind
+coffea$pop <- as.factor(pop_info$pop)
+
+cat("SNPs brutos:", nLoc(coffea), " | Indivíduos:", nInd(coffea), "\n")
+print(table(pop(coffea)))
+
+# ==============================================================================
+# 2. FILTROS DE QUALIDADE
+# ==============================================================================
+cat("\n>>> 2. Aplicando filtros de qualidade...\n")
+
+c1 <- gl.keep.pop(coffea, pop.list = c("Robusta", "Conilon", "Angolano"),
+                  mono.rm = TRUE, recalc = TRUE)
+c2 <- gl.filter.reproducibility(c1, t = 0.95)
+c3 <- gl.filter.callrate(c2, method = "loc", threshold = 0.85, mono.rm = TRUE, recalc = TRUE)
+c4 <- gl.filter.maf(c3, threshold = 0.05)
+c5 <- gl.recalc.metrics(c4)
+
+cat("SNPs após filtros:", nLoc(c5), "\n")
+c6 <- c5
+
+# ==============================================================================
+# 3. IMPUTAÇÃO (MODA)
+# ==============================================================================
+cat("\n>>> 3. Imputando valores ausentes (moda por SNP)...\n")
+
+get_mode <- function(x) {
+  ux <- unique(x[!is.na(x)])
+  if (length(ux) == 0) return(NA)
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+geno_final <- as.matrix(c6)
+pop_final <- as.factor(c6$pop)
+levels(pop_final) <- make.names(levels(pop_final))
+
+df_geno <- as.data.frame(geno_final)
+modas <- apply(df_geno, 2, get_mode)
+
+for (j in 1:ncol(df_geno)) {
+  if (any(is.na(df_geno[, j]))) {
+    df_geno[is.na(df_geno[, j]), j] <- modas[j]
+  }
+}
+cat("Imputação concluída.\n")
+
+# ==============================================================================
+# 4. CRIAR DATA FRAME FINAL
+# ==============================================================================
+cat("\n>>> 4. Preparando data frame final...\n")
+
+dados <- df_geno
+dados$populacao <- pop_final
+
+cat("Dimensões finais:", dim(dados), "\n")
+print(table(dados$populacao))
+
+snps_usados <- colnames(df_geno)
+saveRDS(snps_usados, "resultados/snps_usados.rds")
+
+# ==============================================================================
+# 5. DIVIDIR TREINO (70%) E TESTE (30%)
+# ==============================================================================
+cat("\n>>> 5. Dividindo treino (70%) e teste (30%)...\n")
+
+indices <- createDataPartition(dados$populacao, p = 0.8, list = FALSE)
+treino_raw <- dados[indices, ]
+teste_raw  <- dados[-indices, ]
+
+cat("Treino:", dim(treino_raw), "\n")
+cat("Teste :", dim(teste_raw), "\n")
+cat("Proporções treino:\n"); print(prop.table(table(treino_raw$populacao)))
+cat("Proporções teste:\n"); print(prop.table(table(teste_raw$populacao)))
+
+# ==============================================================================
+# 6. PADRONIZAR (COM BASE NO TREINO)
+# ==============================================================================
+cat("\n>>> 6. Padronizando variáveis...\n")
+
+padronizar <- function(df, medias, desvios) {
+  for (j in 1:ncol(df)) {
+    if (desvios[j] > 0) {
+      df[, j] <- (df[, j] - medias[j]) / desvios[j]
+    } else {
+      df[, j] <- df[, j] - medias[j]
+    }
+  }
+  return(df)
+}
+
+medias_treino <- apply(treino_raw[, -ncol(treino_raw)], 2, mean, na.rm = TRUE)
+desvios_treino <- apply(treino_raw[, -ncol(treino_raw)], 2, sd, na.rm = TRUE)
+
+treino <- padronizar(treino_raw[, -ncol(treino_raw)], medias_treino, desvios_treino)
+treino$populacao <- treino_raw$populacao
+
+teste <- padronizar(teste_raw[, -ncol(teste_raw)], medias_treino, desvios_treino)
+teste$populacao <- teste_raw$populacao
+
+n_snps <- ncol(treino) - 1
+cat("SNPs utilizados:", n_snps, "\n")
+
+# ==============================================================================
+# 7. CONFIGURAR VALIDAÇÃO CRUZADA
+# ==============================================================================
+cat("\n>>> 7. Configurando validação cruzada...\n")
+
+ctrl <- trainControl(method = "repeatedcv",
+                     number = 5,
+                     repeats = 3,
+                     classProbs = TRUE,
+                     summaryFunction = multiClassSummary,
+                     sampling = "up",
+                     savePredictions = "final",
+                     verboseIter = FALSE)
+
+# ==============================================================================
+# 8. TREINAR MODELOS (COM MEDIÇÃO DE TEMPO)
+# ==============================================================================
+cat("\n>>> 8. Treinando modelos (com medição de tempo)...\n")
+
+# SVM Linear
+cat("\n--- SVM Linear ---\n")
+grid_svm <- expand.grid(C = c(0.1, 1, 10, 100))
+set.seed(123)
+tempo_svm <- system.time({
+  modelo_svm <- train(populacao ~ ., data = treino, method = "svmLinear",
+                      trControl = ctrl, tuneGrid = grid_svm, metric = "Kappa")
+})
+print(modelo_svm)
+cat("Tempo de treino SVM:", tempo_svm[3], "segundos\n")
+
+# Random Forest
+cat("\n--- Random Forest ---\n")
+mtry_candidatos <- c(floor(sqrt(n_snps)), floor(n_snps/3), floor(n_snps/2))
+mtry_candidatos <- mtry_candidatos[mtry_candidatos >= 1 & mtry_candidatos <= n_snps]
+mtry_candidatos <- unique(mtry_candidatos)
+if (length(mtry_candidatos) == 0) mtry_candidatos <- max(1, floor(sqrt(n_snps)))
+grid_rf <- data.frame(mtry = mtry_candidatos)
+
+set.seed(123)
+tempo_rf <- system.time({
+  modelo_rf <- train(populacao ~ ., data = treino, method = "rf",
+                     trControl = ctrl, tuneGrid = grid_rf, metric = "Kappa",
+                     ntree = 500, importance = TRUE)
+})
+print(modelo_rf)
+cat("Tempo de treino RF:", tempo_rf[3], "segundos\n")
+
+# GBM
+cat("\n--- GBM ---\n")
+grid_gbm <- expand.grid(n.trees = c(100, 300, 500),
+                        interaction.depth = c(1, 3, 5),
+                        shrinkage = c(0.01, 0.1),
+                        n.minobsinnode = 10)
+set.seed(123)
+tempo_gbm <- system.time({
+  modelo_gbm <- train(populacao ~ ., data = treino, method = "gbm",
+                      trControl = ctrl, tuneGrid = grid_gbm, metric = "Kappa",
+                      verbose = FALSE)
+})
+print(modelo_gbm)
+cat("Tempo de treino GBM:", tempo_gbm[3], "segundos\n")
+
+# Rede Neural
+cat("\n--- Rede Neural ---\n")
+grid_nnet <- expand.grid(size = c(1, 3, 5), decay = c(0.01, 0.1, 0.5))
+set.seed(123)
+tempo_nnet <- system.time({
+  modelo_nnet <- tryCatch(
+    train(populacao ~ ., data = treino, method = "nnet",
+          trControl = ctrl, tuneGrid = grid_nnet, metric = "Kappa",
+          maxit = 500, MaxNWts = 10000, trace = FALSE, linout = FALSE),
+    error = function(e) {
+      cat("Erro - usando fallback (size=3, decay=0.1)\n")
+      grid_fallback <- data.frame(size = 3, decay = 0.1)
+      train(populacao ~ ., data = treino, method = "nnet",
+            trControl = ctrl, tuneGrid = grid_fallback, metric = "Kappa",
+            maxit = 500, MaxNWts = 10000, trace = FALSE, linout = FALSE)
+    }
+  )
+})
+print(modelo_nnet)
+cat("Tempo de treino Rede Neural:", tempo_nnet[3], "segundos\n")
+
+# ==============================================================================
+# 9. AVALIAR MODELOS NO TESTE (BÁSICO)
+# ==============================================================================
+cat("\n>>> 9. Avaliando modelos no teste...\n")
+
+avaliar_modelo <- function(modelo, teste, nome) {
+  pred <- predict(modelo, teste)
+  cm <- confusionMatrix(pred, teste$populacao)
+  cat("\n##### ", nome, " #####\n")
+  print(cm)
+  return(c(Accuracy = cm$overall["Accuracy"], Kappa = cm$overall["Kappa"]))
+}
+
+metricas_teste <- rbind(
+  SVM = avaliar_modelo(modelo_svm, teste, "SVM Linear"),
+  RF = avaliar_modelo(modelo_rf, teste, "Random Forest"),
+  GBM = avaliar_modelo(modelo_gbm, teste, "GBM"),
+  nnet = avaliar_modelo(modelo_nnet, teste, "Rede Neural")
+)
+
+cat("\n=== Comparação de desempenho ===\n")
+print(metricas_teste)
+
+# ==============================================================================
+# 10. SALVAR MODELOS E PARÂMETROS
+# ==============================================================================
+cat("\n>>> 10. Salvando modelos...\n")
+
+saveRDS(modelo_svm, "resultados/modelo_svm_final.rds")
+saveRDS(modelo_rf, "resultados/modelo_rf_final.rds")
+saveRDS(modelo_gbm, "resultados/modelo_gbm_final.rds")
+saveRDS(modelo_nnet, "resultados/modelo_nnet_final.rds")
+
+param_transformacao <- list(
+  modas = modas,
+  medias = medias_treino,
+  desvios = desvios_treino,
+  snps_usados = snps_usados
+)
+saveRDS(param_transformacao, "resultados/param_transformacao.rds")
+
+# ==============================================================================
+# 11. CLASSIFICAR NOVOS GRUPOS (do arquivo original)
+# ==============================================================================
+cat("\n>>> 11. Classificando grupos adicionais...\n")
+
+grupos_novos <- c("Restante", "30", "35", "Robusta_Amazonico", 
+                  "Robusta_Eliminado", "Conilon_Eliminado", "Angolano_Eliminado")
+
+if (!exists("coffea")) {
+  cat("Recarregando dados originais...\n")
+  coffea <- gl.read.dart("Report_SNPs_1Row_Blast_Canephora_SC321_466_532.csv")
+  pop_info <- read.csv("ind_pop2.csv", sep = ",")
+  coffea$ind.names <- pop_info$ind
+  coffea$pop <- as.factor(pop_info$pop)
+}
+
+grupos_existentes <- intersect(grupos_novos, levels(coffea$pop))
+if (length(grupos_existentes) == 0) {
+  cat("Nenhum dos grupos encontrado no arquivo original.\n")
+  cat("Níveis disponíveis:", levels(coffea$pop), "\n")
+} else {
+  resultados_todos <- data.frame()
+  for (grp in grupos_existentes) {
+    cat("\n--- Processando grupo:", grp, "---\n")
+    ind_grp <- which(coffea$pop == grp)
+    cat("Indivíduos encontrados:", length(ind_grp), "\n")
+    if (length(ind_grp) > 0) {
+      geno_completo <- as.matrix(coffea)
+      geno_raw <- geno_completo[ind_grp, snps_usados, drop = FALSE]
+      geno_imp <- geno_raw
+      for (j in 1:ncol(geno_imp)) {
+        nas <- is.na(geno_imp[, j])
+        if (any(nas)) {
+          snp_nome <- colnames(geno_imp)[j]
+          geno_imp[nas, j] <- modas[snp_nome]
+        }
+      }
+      for (j in 1:ncol(geno_imp)) {
+        snp_nome <- colnames(geno_imp)[j]
+        if (desvios_treino[snp_nome] > 0) {
+          geno_imp[, j] <- (geno_imp[, j] - medias_treino[snp_nome]) / desvios_treino[snp_nome]
+        } else {
+          geno_imp[, j] <- geno_imp[, j] - medias_treino[snp_nome]
+        }
+      }
+      df_novos <- as.data.frame(geno_imp)
+      colnames(df_novos) <- snps_usados
+      
+      modelos <- list(SVM = modelo_svm, RF = modelo_rf, GBM = modelo_gbm, nnet = modelo_nnet)
+      pred_df <- data.frame(
+        Individuo = indNames(coffea)[ind_grp],
+        Grupo_original = grp
+      )
+      for (nome in names(modelos)) {
+        pred <- predict(modelos[[nome]], df_novos)
+        prob <- predict(modelos[[nome]], df_novos, type = "prob")
+        pred_df[[paste0("Classe_", nome)]] <- as.character(pred)
+        pred_df[[paste0("Prob_max_", nome)]] <- apply(prob, 1, max, na.rm = TRUE)
+      }
+      resultados_todos <- rbind(resultados_todos, pred_df)
+    }
+  }
+  if (nrow(resultados_todos) > 0) {
+    write.csv(resultados_todos, "resultados/classificacao_grupos_novos.csv", row.names = FALSE)
+    cat("\nResultados salvos em 'resultados/classificacao_grupos_novos.csv'\n")
+    cat("\n=== Resumo das classificações ===\n")
+    for (nome in names(modelos)) {
+      cat("\nModelo:", nome, "\n")
+      print(table(resultados_todos[[paste0("Classe_", nome)]]))
+    }
+  }
+}
+
+# ==============================================================================
+# 12. MDS (Multidimensional Scaling) com todos os dados (treino + grupos novos)
+# ==============================================================================
+cat("\n>>> 12. Gerando MDS (2D e 3D) com todos os dados...\n")
+
+# Preparar matriz de dados para MDS
+dados_mds <- treino[, snps_usados]
+rotulos_mds <- as.character(treino$populacao)
+
+if (exists("resultados_todos") && nrow(resultados_todos) > 0) {
+  ind_novos <- which(coffea$pop %in% grupos_existentes)
+  geno_novos_raw <- as.matrix(coffea)[ind_novos, snps_usados, drop = FALSE]
+  geno_novos_imp <- geno_novos_raw
+  for (j in 1:ncol(geno_novos_imp)) {
+    nas <- is.na(geno_novos_imp[, j])
+    if (any(nas)) {
+      snp_nome <- colnames(geno_novos_imp)[j]
+      geno_novos_imp[nas, j] <- modas[snp_nome]
+    }
+  }
+  for (j in 1:ncol(geno_novos_imp)) {
+    snp_nome <- colnames(geno_novos_imp)[j]
+    if (desvios_treino[snp_nome] > 0) {
+      geno_novos_imp[, j] <- (geno_novos_imp[, j] - medias_treino[snp_nome]) / desvios_treino[snp_nome]
+    } else {
+      geno_novos_imp[, j] <- geno_novos_imp[, j] - medias_treino[snp_nome]
+    }
+  }
+  dados_mds <- rbind(dados_mds, geno_novos_imp)
+  rotulos_mds <- c(rotulos_mds, as.character(coffea$pop[ind_novos]))
+}
+
+# Calcular matriz de distâncias (Euclidiana)
+dist_mat <- dist(dados_mds, method = "euclidean")
+
+# MDS clássico (métrico) com 3 dimensões
+mds <- cmdscale(dist_mat, k = 3, eig = TRUE)
+mds_coords <- as.data.frame(mds$points)
+colnames(mds_coords) <- c("MDS1", "MDS2", "MDS3")
+mds_coords$Grupo <- rotulos_mds
+# Adicionar identificador (nome do indivíduo)
+if (exists("resultados_todos") && nrow(resultados_todos) > 0) {
+  mds_coords$Individuo <- c(rownames(treino), as.character(coffea$ind.names[ind_novos]))
+} else {
+  mds_coords$Individuo <- rownames(treino)
+}
+
+# Variância explicada
+var_exp_mds <- (mds$eig[1:3] / sum(mds$eig)) * 100
+
+# ==================================================================
+# PALETA DE CORES ALTAMENTE DISTINTAS (QUALITATIVA)
+# ==================================================================
+cores_distintas <- c(
+  "#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00", "#FFFF33",
+  "#A65628", "#F781BF", "#999999", "#66C2A5", "#FC8D62", "#8DA0CB",
+  "#E78AC3", "#A6D854", "#FFD92F", "#E5C494", "#B3B3B3", "#1B9E77",
+  "#D95F02", "#7570B3", "#E7298A", "#66A61E", "#E6AB02", "#A6761D"
+)
+
+n_grupos <- length(unique(mds_coords$Grupo))
+if (n_grupos <= length(cores_distintas)) {
+  cores_paleta <- cores_distintas[1:n_grupos]
+} else {
+  cores_paleta <- rainbow(n_grupos)  # fallback
+}
+names(cores_paleta) <- sort(unique(mds_coords$Grupo))
+
+# ---------- Gráfico MDS 2D com elipses e cores melhoradas ----------
+p_mds2d <- ggplot(mds_coords, aes(x = MDS1, y = MDS2, color = Grupo, fill = Grupo)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  stat_ellipse(level = 0.68, linetype = 2, alpha = 0.5, show.legend = FALSE) +  # elipses de confiança
+  scale_color_manual(values = cores_paleta, name = "Grupo") +
+  scale_fill_manual(values = cores_paleta) +
+  labs(x = paste0("MDS1 (", round(var_exp_mds[1], 2), "%)"),
+       y = paste0("MDS2 (", round(var_exp_mds[2], 2), "%)"),
+       title = paste("MDS -", ncol(dados_mds), "SNPs (todos os dados)")) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right",
+        legend.title = element_text(face = "bold"),
+        plot.title = element_text(hjust = 0.5))
+ggsave("resultados/mds_completo_2d.png", plot = p_mds2d, width = 10, height = 8, dpi = 300)
+print(p_mds2d)
+
+# ---------- Gráfico MDS 3D interativo (plotly) com hover mostrando grupo e indivíduo ----------
+# Criar texto para hover
+hover_text <- paste0("Indivíduo: ", mds_coords$Individuo, "<br>Grupo: ", mds_coords$Grupo)
+plot_mds3d <- plot_ly(mds_coords, x = ~MDS1, y = ~MDS2, z = ~MDS3,
+                      color = ~Grupo, colors = cores_paleta,
+                      text = hover_text,
+                      hoverinfo = "text",
+                      type = "scatter3d", mode = "markers",
+                      marker = list(size = 4, opacity = 0.8)) %>%
+  layout(scene = list(xaxis = list(title = paste0("MDS1 (", round(var_exp_mds[1], 2), "%)")),
+                      yaxis = list(title = paste0("MDS2 (", round(var_exp_mds[2], 2), "%)")),
+                      zaxis = list(title = paste0("MDS3 (", round(var_exp_mds[3], 2), "%)"))),
+         title = "MDS 3D - Genótipos de Coffea canephora",
+         legend = list(title = list(text = "Grupo")))
+htmlwidgets::saveWidget(plot_mds3d, "resultados/mds_completo_3d_interativo.html")
+cat("  - MDS 3D interativo salvo como 'mds_completo_3d_interativo.html'\n")
+
+# Versão estática 3D com scatterplot3d e legenda
+png("resultados/mds_completo_3d_estatico.png", width = 1000, height = 800, res = 120)
+cores_pts <- cores_paleta[mds_coords$Grupo]
+s3d <- scatterplot3d(mds_coords$MDS1, mds_coords$MDS2, mds_coords$MDS3,
+                     color = cores_pts, pch = 16, cex.symbols = 1.2,
+                     xlab = paste0("MDS1 (", round(var_exp_mds[1], 2), "%)"),
+                     ylab = paste0("MDS2 (", round(var_exp_mds[2], 2), "%)"),
+                     zlab = paste0("MDS3 (", round(var_exp_mds[3], 2), "%)"),
+                     main = paste("MDS 3D -", ncol(dados_mds), "SNPs"))
+legend("topright", legend = names(cores_paleta), col = cores_paleta, pch = 16, cex = 0.8, title = "Grupo")
+dev.off()
+
+# ==============================================================================
+# 13. MDS com treino + teste (com identificação dos indivíduos)
+# ==============================================================================
+cat("\n>>> 13. MDS com treino e teste (com identificação clara)...\n")
+
+dados_mds2 <- rbind(treino[, snps_usados], teste[, snps_usados])
+rotulos_mds2 <- c(treino$populacao, teste$populacao)
+nomes_mds2 <- c(rownames(treino), rownames(teste))
+nomes_unicos <- make.unique(nomes_mds2, sep = "_")
+
+dist_mat2 <- dist(dados_mds2, method = "euclidean")
+mds2 <- cmdscale(dist_mat2, k = 3, eig = TRUE)
+mds_coords2 <- as.data.frame(mds2$points)
+colnames(mds_coords2) <- c("MDS1", "MDS2", "MDS3")
+mds_coords2$Grupo <- rotulos_mds2
+mds_coords2$Individuo <- nomes_unicos
+mds_coords2$Conjunto <- rep(c("Treino", "Teste"), c(nrow(treino), nrow(teste)))
+
+var_exp_mds2 <- (mds2$eig[1:3] / sum(mds2$eig)) * 100
+
+n_grupos2 <- length(unique(mds_coords2$Grupo))
+if (n_grupos2 <= length(cores_distintas)) {
+  cores_paleta2 <- cores_distintas[1:n_grupos2]
+} else {
+  cores_paleta2 <- rainbow(n_grupos2)
+}
+names(cores_paleta2) <- sort(unique(mds_coords2$Grupo))
+
+# Gráfico 2D com rótulos (ggrepel) e elipses
+p_mds2d_rot <- ggplot(mds_coords2, aes(x = MDS1, y = MDS2, color = Grupo, fill = Grupo)) +
+  geom_point(size = 2.5, alpha = 0.7, aes(shape = Conjunto)) +
+  geom_text_repel(aes(label = Individuo), size = 2.5, max.overlaps = 25, show.legend = FALSE, force = 2) +
+  stat_ellipse(level = 0.68, linetype = 2, alpha = 0.4, show.legend = FALSE) +
+  scale_color_manual(values = cores_paleta2, name = "Grupo") +
+  scale_fill_manual(values = cores_paleta2) +
+  scale_shape_manual(values = c("Treino" = 16, "Teste" = 17), name = "Conjunto") +
+  labs(x = paste0("MDS1 (", round(var_exp_mds2[1], 2), "%)"),
+       y = paste0("MDS2 (", round(var_exp_mds2[2], 2), "%)"),
+       title = paste("MDS -", ncol(dados_mds2), "SNPs (treino + teste)")) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right",
+        legend.box = "vertical",
+        plot.title = element_text(hjust = 0.5))
+ggsave("resultados/mds_treino_teste_2d.png", plot = p_mds2d_rot, width = 12, height = 9, dpi = 300)
+print(p_mds2d_rot)
+
+# Gráfico 3D interativo para treino+teste com hover
+hover_text2 <- paste0("Indivíduo: ", mds_coords2$Individuo, "<br>Grupo: ", mds_coords2$Grupo, "<br>Conjunto: ", mds_coords2$Conjunto)
+plot_mds3d_treino_teste <- plot_ly(mds_coords2, x = ~MDS1, y = ~MDS2, z = ~MDS3,
+                                   color = ~Grupo, colors = cores_paleta2,
+                                   text = hover_text2,
+                                   hoverinfo = "text",
+                                   type = "scatter3d", mode = "markers",
+                                   marker = list(size = 4, opacity = 0.8,
+                                                 symbol = ~ifelse(Conjunto == "Treino", "circle", "triangle-up"))) %>%
+  layout(scene = list(xaxis = list(title = paste0("MDS1 (", round(var_exp_mds2[1], 2), "%)")),
+                      yaxis = list(title = paste0("MDS2 (", round(var_exp_mds2[2], 2), "%)")),
+                      zaxis = list(title = paste0("MDS3 (", round(var_exp_mds2[3], 2), "%)"))),
+         title = "MDS 3D - Treino + Teste",
+         legend = list(title = list(text = "Grupo")))
+htmlwidgets::saveWidget(plot_mds3d_treino_teste, "resultados/mds_treino_teste_3d_interativo.html")
+cat("  - MDS 3D interativo (treino+teste) salvo como 'mds_treino_teste_3d_interativo.html'\n")
+
+# ==============================================================================
+# 14. IMPORTÂNCIA DOS SNPs
+# ==============================================================================
+cat("\n>>> 14. Calculando importância dos SNPs...\n")
+
+imp_rf <- varImp(modelo_rf, scale = TRUE)
+png("resultados/importancia_rf_top20.png", width = 800, height = 600)
+plot(imp_rf, top = 20, main = "Random Forest - 20 SNPs mais importantes")
+dev.off()
+write.csv(imp_rf$importance, "resultados/importancia_rf_completa.csv")
+
+imp_gbm <- varImp(modelo_gbm, scale = TRUE)
+png("resultados/importancia_gbm_top20.png", width = 800, height = 600)
+plot(imp_gbm, top = 20, main = "GBM - 20 SNPs mais importantes")
+dev.off()
+write.csv(imp_gbm$importance, "resultados/importancia_gbm_completa.csv")
+
+# ==============================================================================
+# 15. ANÁLISES ESTENDIDAS (MÉTRICAS DETALHADAS, CURVAS ROC, ETC.)
+# ==============================================================================
+cat("\n>>> 15. Iniciando análises estendidas...\n")
+
+# Criar subpastas
+dir.create("resultados/metricas", showWarnings = FALSE)
+dir.create("resultados/visualizacoes", showWarnings = FALSE)
+dir.create("resultados/curvas_roc", showWarnings = FALSE)
+dir.create("resultados/mds_predicoes", showWarnings = FALSE)
+dir.create("resultados/dependencia_parcial", showWarnings = FALSE)
+dir.create("resultados/learning_curves", showWarnings = FALSE)
+dir.create("resultados/tempo", showWarnings = FALSE)
+dir.create("resultados/importancias", showWarnings = FALSE)
+
+# Lista de modelos
+modelos <- list(SVM = modelo_svm, RF = modelo_rf, GBM = modelo_gbm, nnet = modelo_nnet)
+
+# 15.1 Métricas detalhadas
+cat("  - Métricas detalhadas\n")
+extrair_metricas <- function(modelo, teste, nome_modelo) {
+  pred <- predict(modelo, teste)
+  cm <- confusionMatrix(pred, teste$populacao)
+  metricas_globais <- data.frame(
+    Modelo = nome_modelo,
+    Acurácia = cm$overall["Accuracy"],
+    Kappa = cm$overall["Kappa"],
+    IC_inf = cm$overall["AccuracyLower"],
+    IC_sup = cm$overall["AccuracyUpper"],
+    P_valor = cm$overall["AccuracyPValue"]
+  )
+  metricas_classe <- data.frame(
+    Modelo = nome_modelo,
+    Classe = rownames(cm$byClass),
+    Sensibilidade = cm$byClass[, "Sensitivity"],
+    Especificidade = cm$byClass[, "Specificity"],
+    Pos_Pred_Valor = cm$byClass[, "Pos Pred Value"],
+    Neg_Pred_Valor = cm$byClass[, "Neg Pred Value"],
+    Precisão = cm$byClass[, "Precision"],
+    Recall = cm$byClass[, "Recall"],
+    F1 = cm$byClass[, "F1"]
+  )
+  write.csv(metricas_globais, paste0("resultados/metricas/metricas_globais_", nome_modelo, ".csv"), row.names = FALSE)
+  write.csv(metricas_classe, paste0("resultados/metricas/metricas_classe_", nome_modelo, ".csv"), row.names = FALSE)
+  return(list(global = metricas_globais, classe = metricas_classe, cm = cm))
+}
+
+metricas_detalhadas <- list()
+for (nome in names(modelos)) {
+  metricas_detalhadas[[nome]] <- extrair_metricas(modelos[[nome]], teste, nome)
+}
+
+# Gráfico comparativo de acurácia e kappa
+df_comp <- do.call(rbind, lapply(names(modelos), function(n) metricas_detalhadas[[n]]$global))
+df_plot <- melt(df_comp[, c("Modelo", "Acurácia", "Kappa")], id.vars = "Modelo")
+p_comp <- ggplot(df_plot, aes(x = Modelo, y = value, fill = variable)) +
+  geom_bar(stat = "identity", position = position_dodge()) +
+  labs(title = "Comparação de Acurácia e Kappa entre Modelos", y = "Valor") +
+  theme_minimal()
+ggsave("resultados/metricas/comparacao_acuracia_kappa.png", p_comp, width = 6, height = 4)
+
+# 15.2 Matrizes de confusão visuais
+cat("  - Matrizes de confusão\n")
+for (nome in names(modelos)) {
+  cm_abs <- metricas_detalhadas[[nome]]$cm$table
+  png(paste0("resultados/visualizacoes/matriz_confusao_", nome, ".png"), width = 800, height = 600)
+  corrplot(as.matrix(cm_abs), method = "color", is.corr = FALSE,
+           title = paste("Matriz de Confusão -", nome), mar = c(0,0,2,0),
+           col = colorRampPalette(c("white", "steelblue"))(100))
+  dev.off()
+  
+  cm_norm <- sweep(cm_abs, 1, rowSums(cm_abs), "/") * 100
+  png(paste0("resultados/visualizacoes/matriz_confusao_norm_", nome, ".png"), width = 800, height = 600)
+  corrplot(as.matrix(cm_norm), method = "color", is.corr = FALSE,
+           title = paste("Matriz de Confusão Normalizada -", nome), mar = c(0,0,2,0),
+           col = colorRampPalette(c("white", "steelblue"))(100),
+           cl.lim = c(0, 100))
+  dev.off()
+  
+  df_cm <- as.data.frame(as.table(cm_abs))
+  colnames(df_cm) <- c("Predito", "Verdadeiro", "Freq")
+  p_cm <- ggplot(df_cm, aes(x = Verdadeiro, y = Predito, fill = Freq)) +
+    geom_tile() + geom_text(aes(label = Freq), size = 5) +
+    scale_fill_gradient(low = "white", high = "steelblue") +
+    labs(title = paste("Matriz de Confusão -", nome)) + theme_minimal()
+  ggsave(paste0("resultados/visualizacoes/matriz_confusao_ggplot_", nome, ".png"), p_cm, width = 6, height = 5)
+}
+
+# 15.3 Curvas ROC multiclasse
+cat("  - Curvas ROC\n")
+plot_roc_multiclasse <- function(modelo, teste, nome_modelo) {
+  probs <- predict(modelo, teste, type = "prob")
+  classes <- levels(teste$populacao)
+  roc_list <- list()
+  for (cl in classes) {
+    resposta_bin <- ifelse(teste$populacao == cl, 1, 0)
+    roc_obj <- roc(resposta_bin, probs[, cl], quiet = TRUE)
+    roc_list[[cl]] <- roc_obj
+  }
+  p <- ggroc(roc_list, legacy.axes = TRUE) +
+    geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
+    labs(title = paste("Curvas ROC -", nome_modelo), x = "1 - Especificidade", y = "Sensibilidade") +
+    theme_minimal()
+  ggsave(paste0("resultados/curvas_roc/roc_", nome_modelo, ".png"), p, width = 6, height = 5)
+  aucs <- sapply(roc_list, auc)
+  df_auc <- data.frame(Classe = names(aucs), AUC = as.numeric(aucs))
+  write.csv(df_auc, paste0("resultados/curvas_roc/auc_", nome_modelo, ".csv"), row.names = FALSE)
+  return(df_auc)
+}
+
+roc_aucs <- list()
+for (nome in names(modelos)) {
+  roc_aucs[[nome]] <- plot_roc_multiclasse(modelos[[nome]], teste, nome)
+}
+df_auc_comp <- do.call(rbind, lapply(names(roc_aucs), function(n) {
+  data.frame(Modelo = n, Classe = roc_aucs[[n]]$Classe, AUC = roc_aucs[[n]]$AUC)
+}))
+write.csv(df_auc_comp, "resultados/curvas_roc/comparacao_auc.csv", row.names = FALSE)
+p_auc <- ggplot(df_auc_comp, aes(x = Modelo, y = AUC, fill = Classe)) +
+  geom_bar(stat = "identity", position = position_dodge()) +
+  labs(title = "Comparação de AUC por Modelo", y = "AUC") + theme_minimal()
+ggsave("resultados/curvas_roc/comparacao_auc.png", p_auc, width = 8, height = 5)
+
+# 15.4 Visualização das predições sobre o MDS (acertos/erros)
+cat("  - Predições sobre MDS\n")
+for (nome in names(modelos)) {
+  pred <- predict(modelos[[nome]], teste)
+  mds_coords2$Pred <- NA
+  mds_coords2$Pred[(nrow(treino)+1):(nrow(treino)+nrow(teste))] <- as.character(pred)
+  mds_coords2$Acerto <- NA
+  mds_coords2$Acerto[(nrow(treino)+1):(nrow(treino)+nrow(teste))] <- 
+    ifelse(mds_coords2$Grupo[(nrow(treino)+1):(nrow(treino)+nrow(teste))] == pred, "Acerto", "Erro")
+  mds_coords2$Acerto[1:nrow(treino)] <- "Treino"
+  
+  p_mds_pred <- ggplot(mds_coords2, aes(x = MDS1, y = MDS2, color = Grupo, shape = Acerto)) +
+    geom_point(size = 2.5, alpha = 0.8) +
+    scale_color_manual(values = cores_paleta2, name = "Grupo") +
+    scale_shape_manual(values = c("Acerto" = 16, "Erro" = 4, "Treino" = 1), name = "Status") +
+    labs(title = paste(nome, "- Predições no teste (MDS)"), subtitle = "Cruz = erro") +
+    theme_minimal()
+  ggsave(paste0("resultados/mds_predicoes/mds_predicoes_", nome, ".png"), p_mds_pred, width = 8, height = 6)
+}
+
+# 15.5 Boxplots de probabilidades por classe
+cat("  - Boxplots de probabilidades\n")
+for (nome in names(modelos)) {
+  modelo <- modelos[[nome]]
+  probs <- predict(modelo, teste, type = "prob")
+  df_prob <- melt(as.data.frame(probs), variable.name = "Classe_predita", value.name = "Probabilidade")
+  df_prob$Verdadeiro <- rep(teste$populacao, each = ncol(probs))
+  p_box <- ggplot(df_prob, aes(x = Classe_predita, y = Probabilidade, fill = Classe_predita)) +
+    geom_boxplot(alpha = 0.7) + facet_wrap(~Verdadeiro, scales = "free_y") +
+    labs(title = paste("Distribuição das Probabilidades -", nome), x = "Classe Predita", y = "Probabilidade") +
+    theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  ggsave(paste0("resultados/visualizacoes/boxplot_prob_", nome, ".png"), p_box, width = 10, height = 6)
+}
+
+# 15.6 Comparação da validação cruzada (boxplots)
+cat("  - Validação cruzada (boxplots)\n")
+df_cv <- data.frame()
+for (nome in names(modelos)) {
+  modelo <- modelos[[nome]]
+  if (!is.null(modelo$resample) && "Accuracy" %in% colnames(modelo$resample)) {
+    df_cv <- rbind(df_cv, data.frame(Modelo = nome, Acurácia_CV = modelo$resample$Accuracy))
+  }
+}
+if (nrow(df_cv) > 0) {
+  p_cv <- ggplot(df_cv, aes(x = Modelo, y = Acurácia_CV, fill = Modelo)) +
+    geom_boxplot() + labs(title = "Acurácia na Validação Cruzada (5x3)", y = "Acurácia") +
+    theme_minimal()
+  ggsave("resultados/metricas/cv_acuracia_boxplot.png", p_cv, width = 6, height = 5)
+  cv_summary <- df_cv %>% group_by(Modelo) %>% summarise(
+    Media = mean(Acurácia_CV), DP = sd(Acurácia_CV), Min = min(Acurácia_CV), Max = max(Acurácia_CV)
+  )
+  write.csv(cv_summary, "resultados/metricas/cv_acuracia_summary.csv", row.names = FALSE)
+}
+
+# 15.7 Heatmap de concordância entre modelos
+cat("  - Concordância entre modelos\n")
+preds_list <- lapply(modelos, function(m) predict(m, teste))
+df_preds <- as.data.frame(preds_list)
+kappa_matrix <- matrix(NA, ncol = length(modelos), nrow = length(modelos))
+rownames(kappa_matrix) <- colnames(kappa_matrix) <- names(modelos)
+
+for (i in 1:length(modelos)) {
+  for (j in 1:length(modelos)) {
+    if (i == j) {
+      kappa_matrix[i, j] <- 1
+    } else {
+      cm <- table(df_preds[, i], df_preds[, j])
+      kappa_val <- cohen.kappa(cm)$kappa
+      kappa_matrix[i, j] <- kappa_val
+    }
+  }
+}
+
+png("resultados/visualizacoes/heatmap_concordancia_modelos.png", width = 800, height = 600)
+corrplot(kappa_matrix, method = "color", type = "full", is.corr = TRUE,
+         title = "Concordância (Kappa) entre Modelos", mar = c(0,0,2,0))
+dev.off()
+
+# 15.8 Curvas de aprendizado
+cat("  - Curvas de aprendizado\n")
+learning_curve <- function(modelo, dados, nome_modelo, fracs = seq(0.1, 1, by = 0.1)) {
+  acuracias <- numeric(length(fracs))
+  for (i in seq_along(fracs)) {
+    set.seed(123)
+    n_amostras <- floor(fracs[i] * nrow(dados))
+    idx <- sample(1:nrow(dados), n_amostras, replace = FALSE)
+    dados_sub <- dados[idx, ]
+    treino_sub <- dados_sub[, -ncol(dados_sub)]
+    treino_sub$populacao <- dados_sub$populacao
+    if (nome_modelo == "SVM") {
+      modelo_sub <- train(populacao ~ ., data = treino_sub, method = "svmLinear",
+                          trControl = trainControl(method = "none"), tuneGrid = data.frame(C = modelo$bestTune$C))
+    } else if (nome_modelo == "RF") {
+      modelo_sub <- randomForest(populacao ~ ., data = treino_sub, ntree = 500, mtry = modelo$bestTune$mtry)
+    } else if (nome_modelo == "GBM") {
+      modelo_sub <- gbm(populacao ~ ., data = treino_sub, n.trees = modelo$bestTune$n.trees,
+                        interaction.depth = modelo$bestTune$interaction.depth,
+                        shrinkage = modelo$bestTune$shrinkage,
+                        n.minobsinnode = modelo$bestTune$n.minobsinnode,
+                        distribution = "multinomial", verbose = FALSE)
+    } else if (nome_modelo == "nnet") {
+      modelo_sub <- nnet(populacao ~ ., data = treino_sub, size = modelo$bestTune$size,
+                         decay = modelo$bestTune$decay, maxit = 500, trace = FALSE)
+    }
+    pred <- predict(modelo_sub, teste[, -ncol(teste)])
+    acuracias[i] <- mean(pred == teste$populacao)
+  }
+  return(data.frame(Fracao = fracs, Acurácia = acuracias))
+}
+
+curvas <- list()
+for (nome in names(modelos)) {
+  cat("    ", nome, "\n")
+  curvas[[nome]] <- learning_curve(modelos[[nome]], treino, nome, fracs = seq(0.1, 1, 0.1))
+}
+df_curvas <- do.call(rbind, lapply(names(curvas), function(n) {
+  data.frame(Modelo = n, curvas[[n]])
+}))
+p_lc <- ggplot(df_curvas, aes(x = Fracao, y = Acurácia, color = Modelo)) +
+  geom_line(size = 1) + geom_point(size = 2) +
+  labs(title = "Curvas de Aprendizado", x = "Proporção do Treino", y = "Acurácia no Teste") +
+  theme_minimal()
+ggsave("resultados/learning_curves/learning_curves.png", p_lc, width = 8, height = 5)
+
+# 15.9 Gráficos de calibração
+cat("  - Calibração\n")
+for (nome in names(modelos)) {
+  modelo <- modelos[[nome]]
+  probs <- predict(modelo, teste, type = "prob")
+  classes <- levels(teste$populacao)
+  df_cal <- data.frame()
+  for (cl in classes) {
+    prob_cl <- probs[, cl]
+    real <- ifelse(teste$populacao == cl, 1, 0)
+    bins <- cut(prob_cl, breaks = seq(0, 1, 0.1), include.lowest = TRUE)
+    bin_means <- tapply(prob_cl, bins, mean, na.rm = TRUE)
+    obs_means <- tapply(real, bins, mean, na.rm = TRUE)
+    df_cal <- rbind(df_cal, data.frame(Classe = cl, Probabilidade_Predita = bin_means, Proporcao_Observada = obs_means))
+  }
+  p_cal <- ggplot(df_cal, aes(x = Probabilidade_Predita, y = Proporcao_Observada, color = Classe)) +
+    geom_point() + geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+    labs(title = paste("Gráfico de Calibração -", nome), x = "Probabilidade Predita", y = "Proporção Observada") +
+    coord_equal() + theme_minimal()
+  ggsave(paste0("resultados/visualizacoes/calibracao_", nome, ".png"), p_cal, width = 6, height = 5)
+}
+
+# 15.10 Comparação de importância dos SNPs (RF vs GBM)
+cat("  - Comparação de importância\n")
+if (exists("imp_rf") && exists("imp_gbm")) {
+  imp_rf_vec <- rowMeans(imp_rf$importance, na.rm = TRUE)
+  imp_gbm_vec <- rowMeans(imp_gbm$importance, na.rm = TRUE)
+  df_imp_comp <- data.frame(
+    SNP = names(imp_rf_vec),
+    RF = imp_rf_vec,
+    GBM = imp_gbm_vec[names(imp_rf_vec)]
+  )
+  df_imp_comp <- na.omit(df_imp_comp)
+  df_imp_comp$Media <- rowMeans(df_imp_comp[, c("RF", "GBM")], na.rm = TRUE)
+  df_imp_comp <- df_imp_comp[order(-df_imp_comp$Media), ]
+  top20_imp <- head(df_imp_comp, 20)
+  top20_long <- melt(top20_imp[, c("SNP", "RF", "GBM")], id.vars = "SNP", variable.name = "Modelo", value.name = "Importancia")
+  p_imp_comp <- ggplot(top20_long, aes(x = reorder(SNP, Importancia), y = Importancia, fill = Modelo)) +
+    geom_bar(stat = "identity", position = position_dodge()) +
+    coord_flip() +
+    labs(title = "Top 20 SNPs - Comparação RF vs GBM", x = "SNP", y = "Importância Média") +
+    theme_minimal()
+  ggsave("resultados/importancias/comparacao_rf_gbm_top20.png", p_imp_comp, width = 8, height = 6)
+}
+
+# 15.11 Tempo de treinamento
+cat("  - Tempo de treinamento\n")
+tempos <- data.frame(
+  Modelo = c("SVM", "RF", "GBM", "nnet"),
+  Tempo_segundos = c(tempo_svm[3], tempo_rf[3], tempo_gbm[3], tempo_nnet[3])
+)
+write.csv(tempos, "resultados/tempo/tempos_treinamento.csv", row.names = FALSE)
+p_tempo <- ggplot(tempos, aes(x = Modelo, y = Tempo_segundos, fill = Modelo)) +
+  geom_bar(stat = "identity") +
+  labs(title = "Tempo de Treinamento", y = "Segundos") +
+  theme_minimal()
+ggsave("resultados/tempo/tempos_treinamento.png", p_tempo, width = 6, height = 4)
+
+# 15.12 Resumo final em texto
+cat("  - Gerando resumo final\n")
+sink("resultados/resumo_final.txt")
+cat("========================================\n")
+cat("RESUMO DA CLASSIFICAÇÃO DE GENÓTIPOS\n")
+cat("========================================\n\n")
+cat("Data de execução:", Sys.time(), "\n\n")
+cat("Número de SNPs utilizados:", n_snps, "\n")
+cat("Número de indivíduos no treino:", nrow(treino), "\n")
+cat("Número de indivíduos no teste:", nrow(teste), "\n")
+cat("Distribuição das classes no treino:\n")
+print(table(treino$populacao))
+cat("\nDistribuição das classes no teste:\n")
+print(table(teste$populacao))
+cat("\n\n=== MÉTRICAS GLOBAIS ===\n")
+print(df_comp)
+cat("\n\n=== MÉTRICAS POR CLASSE (exemplo: Random Forest) ===\n")
+print(metricas_detalhadas$RF$classe)
+cat("\n\n=== AUCs POR MODELO ===\n")
+print(df_auc_comp)
+cat("\n\n=== MODELOS SELECIONADOS (hiperparâmetros) ===\n")
+for (nome in names(modelos)) {
+  cat("\n", nome, ":\n")
+  print(modelos[[nome]]$bestTune)
+}
+cat("\n\n=== TOP 10 SNPs MAIS IMPORTANTES (Random Forest) ===\n")
+if (exists("df_imp_comp")) print(head(df_imp_comp[order(-df_imp_comp$RF), c("SNP", "RF")], 10))
+cat("\n\n=== TOP 10 SNPs MAIS IMPORTANTES (GBM) ===\n")
+if (exists("df_imp_comp")) print(head(df_imp_comp[order(-df_imp_comp$GBM), c("SNP", "GBM")], 10))
+cat("\n\n=== TEMPOS DE TREINAMENTO ===\n")
+print(tempos)
+cat("\n\n=== ARQUIVOS GERADOS ===\n")
+cat("- Métricas: pasta 'metricas'\n")
+cat("- Matrizes de confusão: pasta 'visualizacoes'\n")
+cat("- Curvas ROC: pasta 'curvas_roc'\n")
+cat("- Importâncias: pasta 'importancias'\n")
+cat("- MDS com predições: pasta 'mds_predicoes'\n")
+cat("- Boxplots de probabilidades: pasta 'visualizacoes'\n")
+cat("- Comparação CV: 'metricas/cv_acuracia_boxplot.png'\n")
+cat("- Heatmap concordância: 'visualizacoes/heatmap_concordancia_modelos.png'\n")
+cat("- Curvas de aprendizado: 'learning_curves/learning_curves.png'\n")
+cat("- Calibração: 'visualizacoes/calibracao_*.png'\n")
+cat("- Tempo: pasta 'tempo'\n")
+cat("- MDS 2D e 3D: 'mds_completo_2d.png', 'mds_completo_3d_interativo.html', 'mds_treino_teste_2d.png', 'mds_treino_teste_3d_interativo.html'\n")
+sink()
+
+# ==============================================================================
+# FIM
+# ==============================================================================
+cat("\n", paste(rep("=", 60), collapse = ""))
+cat("\n>>> ANÁLISE CONCLUÍDA! Todos os resultados na pasta 'resultados/'\n")
+cat(paste(rep("=", 60), collapse = ""), "\n")
+
+
+
+
+# ============================================================================
+# PCA (Análise de Componentes Principais) com as mesmas cores dos grupos
+# ============================================================================
+
+# 1. Preparar a matriz de dados para PCA (usando os mesmos dados do MDS)
+#    Se quiser apenas treino+teste, use dados_mds2; se quiser incluir grupos novos, use dados_mds
+dados_pca <- dados_mds   # ou dados_mds2 (treino+teste) – escolha conforme necessidade
+
+# 2. Executar PCA (dados já padronizados, então apenas centrar)
+pca <- prcomp(dados_pca, center = TRUE, scale. = FALSE)
+
+# 3. Variância explicada por cada PC
+var_exp_pca <- (pca$sdev^2 / sum(pca$sdev^2)) * 100
+
+# 4. Criar data frame com coordenadas dos indivíduos e grupos
+pca_coords <- as.data.frame(pca$x[, 1:3])  # PC1, PC2, PC3
+colnames(pca_coords)[1:3] <- c("PC1", "PC2", "PC3")
+pca_coords$Grupo <- rotulos_mds   # mesmo vetor de grupos usado no MDS
+
+# (Opcional) Se quiser identificar indivíduos e conjunto treino/teste:
+# pca_coords$Individuo <- mds_coords$Individuo  # ou c(rownames(treino), ...)
+# pca_coords$Conjunto <- rep(c("Treino","Teste","Novos"), ...)  # ajustar conforme
+
+# 5. Gráfico PCA 2D (PC1 x PC2) com elipses e cores da paleta original
+p_pca2d <- ggplot(pca_coords, aes(x = PC1, y = PC2, color = Grupo, fill = Grupo)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  stat_ellipse(level = 0.68, linetype = 2, alpha = 0.5, show.legend = FALSE) +
+  scale_color_manual(values = cores_paleta, name = "Grupo") +
+  scale_fill_manual(values = cores_paleta) +
+  labs(x = paste0("PC1 (", round(var_exp_pca[1], 2), "%)"),
+       y = paste0("PC2 (", round(var_exp_pca[2], 2), "%)"),
+       title = paste("PCA -", ncol(dados_pca), "SNPs")) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right",
+        plot.title = element_text(hjust = 0.5))
+
+# Salvar gráfico 2D
+ggsave("resultados/pca_completo_2d.png", plot = p_pca2d, width = 10, height = 8, dpi = 300)
+print(p_pca2d)
+
+# 6. (Opcional) Gráfico PCA 3D interativo com plotly
+hover_text_pca <- paste0("Indivíduo: ", mds_coords$Individuo, "<br>Grupo: ", pca_coords$Grupo)
+plot_pca3d <- plot_ly(pca_coords, x = ~PC1, y = ~PC2, z = ~PC3,
+                      color = ~Grupo, colors = cores_paleta,
+                      text = hover_text_pca,
+                      hoverinfo = "text",
+                      type = "scatter3d", mode = "markers",
+                      marker = list(size = 4, opacity = 0.8)) %>%
+  layout(scene = list(xaxis = list(title = paste0("PC1 (", round(var_exp_pca[1], 2), "%)")),
+                      yaxis = list(title = paste0("PC2 (", round(var_exp_pca[2], 2), "%)")),
+                      zaxis = list(title = paste0("PC3 (", round(var_exp_pca[3], 2), "%)"))),
+         title = "PCA 3D - Genótipos de Coffea canephora",
+         legend = list(title = list(text = "Grupo")))
+htmlwidgets::saveWidget(plot_pca3d, "resultados/pca_completo_3d_interativo.html")
